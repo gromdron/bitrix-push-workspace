@@ -1,18 +1,24 @@
-use axum::{Router, routing::get, serve};
+use axum::serve;
 use chrono::Utc;
 use log::LevelFilter;
 use log::info;
 use tokio::net::TcpListener;
 
+mod app;
+mod channel;
+mod commands;
+mod connections;
 mod handlers;
 mod history;
+mod message_id;
 mod models;
-mod parser;
 mod proto;
+mod protocol_error;
+mod response_codec;
 mod settings;
+mod signature;
 mod state;
 
-use handlers::*;
 use settings::Settings;
 
 #[tokio::main]
@@ -36,12 +42,7 @@ async fn main() {
 
     let app_state = state::AppState::new(&settings);
 
-    let app = Router::new()
-        .route("/bitrix/pub/", get(get_stats).post(push_handler))
-        .route("/server-stat/", get(get_stats))
-        .route("/bitrix/subws/", get(bitrix_ws_handler))
-        .route("/bitrix/sub/", get(bitrix_long_poll_handler))
-        .with_state(app_state);
+    let app = app::build_router(app_state);
 
     let listener = TcpListener::bind(format!("0.0.0.0:{}", settings.general.port))
         .await

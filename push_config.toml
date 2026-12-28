@@ -5,14 +5,13 @@ workers = 2
 [history]
 max_length = 5000
 max_ttl = 600
-default_ttl = 30
 
 [security]
-enabled = false
+enabled = true
 key = "CkRkXJYp1zpaHrVavjF6mN5tJNksa5Oh70MjpoPsXcN5haGJgN9J2CnkKGPQLj7jOyADgDrRVWe32PsGL6uWcIRcBiCPyBiCpR6NNKBwdCorDRMaPFUJNHWlcjNcHK9Q"
 
 [log]
 level = "info"
 
 [long_poll]
-timeout_secs = 30
+timeout_secs = 40
