@@ -7,6 +7,12 @@ use std::env;
 pub struct General {
     pub port: u16,
     pub workers: usize,
+    #[serde(default = "default_max_payload_size")]
+    pub max_payload_size: usize,
+}
+
+fn default_max_payload_size() -> usize {
+    1_048_576
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -88,5 +94,38 @@ mod tests {
     fn test_long_poll_default() {
         let lp = LongPoll::default();
         assert_eq!(lp.timeout_secs, 40);
+    }
+
+    #[test]
+    fn max_payload_size_is_read_from_general_config() {
+        let settings: Settings = Config::builder()
+            .add_source(File::from_str(
+                r#"[general]
+port = 9099
+workers = 1
+max_payload_size = 2048
+
+[security]
+enabled = false
+key = ""
+
+[history]
+max_length = 10
+max_ttl = 600
+
+[log]
+level = "warn"
+
+[long_poll]
+timeout_secs = 1
+"#,
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+
+        assert_eq!(settings.general.max_payload_size, 2048);
     }
 }

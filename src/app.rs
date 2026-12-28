@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     body::Body,
-    extract::{OriginalUri, Query, State, ws::WebSocketUpgrade},
+    extract::{DefaultBodyLimit, OriginalUri, Query, State, ws::WebSocketUpgrade},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -17,12 +17,14 @@ use crate::models::{BitrixLongPollQuery, BitrixWsQuery};
 use crate::state::AppState;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let max_payload_size = state.max_payload_size;
     Router::new()
         .route("/bitrix/pub/", get(get_pub_stats).post(push_handler))
         .route("/bitrix/rest/", post(rest_handler))
         .route("/server-stat/", get(get_stats))
         .route("/bitrix/subws/", get(bitrix_ws_handler))
         .route("/bitrix/sub/", get(bitrix_sub_handler).options(options_sub))
+        .layer(DefaultBodyLimit::max(max_payload_size))
         .with_state(state)
 }
 
@@ -106,6 +108,13 @@ mod http_compatibility {
     }
 
     fn make_state(check_signatures: bool) -> Arc<AppState> {
+        make_state_with_payload_limit(check_signatures, 1_048_576)
+    }
+
+    fn make_state_with_payload_limit(
+        check_signatures: bool,
+        max_payload_size: usize,
+    ) -> Arc<AppState> {
         AppState::new(&Settings {
             security: Security {
                 enabled: check_signatures,
@@ -121,6 +130,7 @@ mod http_compatibility {
             general: General {
                 port: 9099,
                 workers: 1,
+                max_payload_size,
             },
             long_poll: LongPoll { timeout_secs: 1 },
         })
@@ -319,6 +329,26 @@ mod http_compatibility {
         assert_eq!(published.body, raw_body);
         assert_eq!(published.expiry, 30);
         assert!(matches!(published.sender, MessageSender::Backend));
+    }
+
+    #[tokio::test]
+    async fn publication_body_above_one_mib_is_rejected() {
+        let state = make_state(true);
+        let body = incoming_data(pb_private_receiver(), &"a".repeat(1_500_000));
+
+        let response = send(state, post("/bitrix/pub/?binaryMode=true", body)).await;
+
+        assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn publication_body_limit_is_configurable() {
+        let state = make_state_with_payload_limit(true, 1024);
+        let body = incoming_data(pb_private_receiver(), &"a".repeat(2048));
+
+        let response = send(state, post("/bitrix/pub/?binaryMode=true", body)).await;
+
+        assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

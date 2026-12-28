@@ -327,6 +327,7 @@ mod tests {
             general: General {
                 port: 9099,
                 workers: 1,
+                max_payload_size: 1_048_576,
             },
             long_poll: crate::settings::LongPoll { timeout_secs },
         })

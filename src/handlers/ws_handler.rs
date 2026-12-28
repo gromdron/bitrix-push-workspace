@@ -484,6 +484,7 @@ mod tests {
             general: General {
                 port: 9099,
                 workers: 1,
+                max_payload_size: 1_048_576,
             },
             long_poll: LongPoll { timeout_secs: 1 },
         })

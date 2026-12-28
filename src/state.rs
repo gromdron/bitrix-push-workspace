@@ -21,6 +21,7 @@ pub struct AppState {
     publication: Mutex<()>,
     pub message_tx: broadcast::Sender<SharedMessage>,
     pub long_poll_timeout_secs: u64,
+    pub max_payload_size: usize,
 }
 
 impl AppState {
@@ -42,6 +43,7 @@ impl AppState {
             publication: Mutex::new(()),
             message_tx,
             long_poll_timeout_secs: settings.long_poll.timeout_secs,
+            max_payload_size: settings.general.max_payload_size,
         })
     }
 
