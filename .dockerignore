@@ -1,1 +1,7 @@
 **/target
+.git
+.superpowers
+docs
+AGENTS.md
+ARCHITECTURE.md
+README.md

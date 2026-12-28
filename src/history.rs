@@ -1,11 +1,11 @@
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use std::collections::VecDeque;
-use std::sync::Arc;
 
-use crate::models::Message;
+use crate::message_id::MessageId;
+use crate::models::{Message, Receiver, SharedMessage};
 
 pub struct MessageHistory {
-    messages: VecDeque<Arc<Message>>,
+    messages: VecDeque<SharedMessage>,
     max_messages: usize,
 }
 
@@ -17,13 +17,16 @@ impl MessageHistory {
         }
     }
 
-    pub fn push(&mut self, msg: Arc<Message>) {
+    pub fn push(&mut self, msg: SharedMessage) {
+        if msg.expiry == 0 {
+            return;
+        }
+
         self.messages.push_back(msg);
 
-        let now = Utc::now();
+        let now = Utc::now().timestamp() as u32;
         while let Some(first) = self.messages.front() {
-            let age = (now - first.created_at).num_seconds() as u32;
-            if age > first.expiry {
+            if is_expired(first, now) {
                 self.messages.pop_front();
             } else {
                 break;
@@ -35,18 +38,33 @@ impl MessageHistory {
         }
     }
 
-    pub fn since(&self, after: DateTime<Utc>) -> Vec<Arc<Message>> {
-        let now = Utc::now();
-        let idx = self.messages.partition_point(|m| m.created_at <= after);
+    pub fn after(&self, mid: MessageId) -> Vec<SharedMessage> {
+        let now = Utc::now().timestamp() as u32;
+        let mut messages: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|message| message.id > mid && !is_expired(message, now))
+            .cloned()
+            .collect();
+        messages.sort_unstable_by_key(|message| message.id);
+        messages
+    }
+
+    pub fn last_for(&self, receivers: &[Receiver]) -> Option<MessageId> {
+        let now = Utc::now().timestamp() as u32;
         self.messages
             .iter()
-            .skip(idx)
-            .filter(|m| {
-                let age = (now - m.created_at).num_seconds() as u32;
-                age <= m.expiry
+            .filter(|message| {
+                !is_expired(message, now)
+                    && message.receivers.iter().any(|message_receiver| {
+                        receivers.iter().any(|receiver| {
+                            receiver.id == message_receiver.id
+                                && receiver.is_private == message_receiver.is_private
+                        })
+                    })
             })
-            .cloned()
-            .collect()
+            .map(|message| message.id)
+            .max()
     }
 
     pub fn len(&self) -> usize {
@@ -54,168 +72,180 @@ impl MessageHistory {
     }
 }
 
+fn is_expired(message: &Message, now: u32) -> bool {
+    message.expiry == 0 || now.saturating_sub(message.created) > message.expiry
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
-    use uuid::Uuid;
+    use crate::message_id::MessageId;
+    use crate::models::{MessageSender, Receiver, SharedMessage};
+    use std::sync::Arc;
 
-    fn make_message(channels: Vec<&str>, created_at: DateTime<Utc>, expiry: u32) -> Arc<Message> {
+    const CHANNEL_A: &str = "3c8264bab589b0de7174e7b0523a40db";
+    const CHANNEL_B: &str = "c18beb389c3e49131dbb2dde597df615";
+
+    fn mid(counter: u64) -> MessageId {
+        MessageId::parse_mid(&format!("1700000000{counter:016}")).unwrap()
+    }
+
+    fn message(
+        id: MessageId,
+        channel: &str,
+        is_private: bool,
+        created: u32,
+        expiry: u32,
+    ) -> SharedMessage {
         Arc::new(Message {
-            id: Uuid::new_v4(),
-            channels: channels.into_iter().map(String::from).collect(),
-            payload: serde_json::json!({}),
-            created_at,
+            id,
+            receivers: vec![Receiver {
+                id: crate::channel::ChannelId::from_hex(channel).unwrap(),
+                is_private,
+                signature: vec![],
+            }],
+            body: "raw body with  spaces".to_string(),
+            created,
             expiry,
+            sender: MessageSender::Backend,
         })
+    }
+
+    fn make_message(expiry: u32) -> SharedMessage {
+        message(
+            mid(1),
+            CHANNEL_A,
+            true,
+            Utc::now().timestamp() as u32,
+            expiry,
+        )
     }
 
     #[test]
     fn test_new_history_is_empty() {
         let history = MessageHistory::new(100, 600);
         assert_eq!(history.len(), 0);
-        let now = Utc::now();
-        assert!(history.since(now).is_empty());
+        assert!(history.after(mid(0)).is_empty());
     }
 
     #[test]
-    fn test_push_and_since() {
-        let now = Utc::now();
+    fn after_excludes_mid_and_returns_newer_in_order() {
+        let created = Utc::now().timestamp() as u32;
         let mut history = MessageHistory::new(100, 600);
-        let t1 = now - TimeDelta::seconds(10);
-        let t2 = now - TimeDelta::seconds(5);
+        history.push(message(mid(1), CHANNEL_A, true, created, 30));
+        history.push(message(mid(3), CHANNEL_A, true, created, 30));
+        history.push(message(mid(2), CHANNEL_A, true, created, 30));
 
-        history.push(make_message(vec!["ch1"], t1, 30));
-        history.push(make_message(vec!["ch2"], t2, 30));
-
-        let after_t0 = now - TimeDelta::seconds(20);
-        assert_eq!(history.since(after_t0).len(), 2);
-
-        let after_t1 = t1 + TimeDelta::milliseconds(1);
-        let result = history.since(after_t1);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].channels, vec!["ch2"]);
+        let result = history.after(mid(1));
+        let ids: Vec<_> = result.iter().map(|message| message.id).collect();
+        assert_eq!(ids, vec![mid(2), mid(3)]);
     }
 
     #[test]
     fn test_max_messages_eviction() {
+        let created = Utc::now().timestamp() as u32 - 10;
         let mut history = MessageHistory::new(3, 600);
-        let base = Utc::now() - TimeDelta::seconds(10);
 
-        let msg_a = make_message(vec!["a"], base, 30);
-        let msg_c = make_message(vec!["c"], base + TimeDelta::seconds(2), 30);
-        let msg_d = make_message(vec!["d"], base + TimeDelta::seconds(3), 30);
-        let msg_e = make_message(vec!["e"], base + TimeDelta::seconds(4), 30);
-
-        let id_a = msg_a.id;
-        let id_c = msg_c.id;
-        let id_d = msg_d.id;
-        let id_e = msg_e.id;
-
-        history.push(msg_a);
-        history.push(make_message(vec!["b"], base + TimeDelta::seconds(1), 30));
-        history.push(msg_c);
-        history.push(msg_d);
-        history.push(msg_e);
+        for counter in 1..=5 {
+            history.push(message(
+                mid(counter),
+                CHANNEL_A,
+                true,
+                created + counter as u32,
+                30,
+            ));
+        }
 
         assert_eq!(history.len(), 3);
-
-        let remaining: Vec<Uuid> = history.since(base).iter().map(|m| m.id).collect();
-        assert_eq!(remaining, vec![id_c, id_d, id_e]);
-        assert!(!remaining.contains(&id_a));
+        let remaining: Vec<_> = history.after(mid(0)).iter().map(|m| m.id).collect();
+        assert_eq!(remaining, vec![mid(3), mid(4), mid(5)]);
     }
 
     #[test]
     fn test_per_message_ttl_eviction_on_push() {
         let mut history = MessageHistory::new(100, 600);
-        let now = Utc::now();
-
-        let old = make_message(vec!["old"], now - TimeDelta::seconds(20), 10);
-        let recent = make_message(vec!["recent"], now - TimeDelta::seconds(1), 30);
-        let recent_id = recent.id;
+        let created = Utc::now().timestamp() as u32;
+        let old = message(mid(1), CHANNEL_A, true, created - 20, 10);
+        let recent = message(mid(2), CHANNEL_B, true, created - 1, 30);
 
         history.push(old);
         history.push(recent);
 
         assert_eq!(history.len(), 1);
-        assert_eq!(history.since(now - TimeDelta::seconds(60))[0].id, recent_id);
+        assert_eq!(history.after(mid(0))[0].id, mid(2));
     }
 
     #[test]
-    fn test_per_message_ttl_filter_in_since() {
+    fn history_filters_expired_messages_on_read() {
         let mut history = MessageHistory::new(100, 600);
-        let now = Utc::now();
-
-        let short_lived = make_message(vec!["short"], now - TimeDelta::seconds(1), 3);
-        let long_lived = make_message(vec!["long"], now - TimeDelta::seconds(1), 60);
-
-        history.push(short_lived.clone());
-        history.push(long_lived.clone());
-
-        assert_eq!(history.len(), 2, "both survive push (age 1s < TTL 3s)");
+        let created = Utc::now().timestamp() as u32;
+        history.push(message(mid(1), CHANNEL_A, true, created, 2));
+        history.push(message(mid(2), CHANNEL_B, true, created, 60));
 
         std::thread::sleep(std::time::Duration::from_millis(3100));
 
-        let result = history.since(now - TimeDelta::seconds(10));
-        assert_eq!(result.len(), 1, "short_lived expired (age > 3s TTL)");
-        assert_eq!(result[0].channels, vec!["long"]);
-    }
-
-    #[test]
-    fn test_since_returns_empty_for_future() {
-        let now = Utc::now();
-        let mut history = MessageHistory::new(100, 600);
-        history.push(make_message(vec!["ch"], now, 30));
-
-        let future = now + TimeDelta::seconds(60);
-        assert!(history.since(future).is_empty());
-    }
-
-    #[test]
-    fn test_since_exact_timestamp_not_included() {
-        let now = Utc::now();
-        let mut history = MessageHistory::new(100, 600);
-        history.push(make_message(vec!["ch"], now, 30));
-
-        let result = history.since(now);
-        assert!(result.is_empty());
+        let result = history.after(mid(0));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, mid(2));
     }
 
     #[test]
     fn test_push_exactly_at_max() {
+        let created = Utc::now().timestamp() as u32 - 10;
         let mut history = MessageHistory::new(3, 600);
-        let base = Utc::now() - TimeDelta::seconds(10);
 
-        history.push(make_message(vec!["a"], base, 30));
-        history.push(make_message(vec!["b"], base + TimeDelta::seconds(1), 30));
-        history.push(make_message(vec!["c"], base + TimeDelta::seconds(2), 30));
+        for counter in 1u32..=3 {
+            history.push(message(
+                mid(counter as u64),
+                CHANNEL_A,
+                true,
+                created + counter,
+                30,
+            ));
+        }
 
         assert_eq!(history.len(), 3);
-        let all = history.since(base - TimeDelta::seconds(1));
-        assert_eq!(all.len(), 3);
-    }
-
-    #[test]
-    fn test_since_very_old_returns_all() {
-        let mut history = MessageHistory::new(100, 600);
-        let now = Utc::now();
-        history.push(make_message(vec!["a"], now - TimeDelta::seconds(50), 60));
-        history.push(make_message(vec!["b"], now - TimeDelta::seconds(30), 60));
-
-        let very_old = now - TimeDelta::seconds(100);
-        assert_eq!(history.since(very_old).len(), 2);
+        assert_eq!(history.after(mid(0)).len(), 3);
     }
 
     #[test]
     fn test_arc_shared_identity() {
         let mut history = MessageHistory::new(100, 600);
-        let msg = make_message(vec!["ch"], Utc::now(), 30);
+        let msg = make_message(30);
         let id = msg.id;
 
         history.push(msg);
 
-        let result = history.since(Utc::now() - TimeDelta::seconds(10));
+        let result = history.after(mid(0));
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, id);
+    }
+
+    #[test]
+    fn zero_expiry_is_not_historical() {
+        let mut history = MessageHistory::new(10, 600);
+        let msg = make_message(0);
+        let live = msg.clone();
+        history.push(msg.clone());
+        assert_eq!(history.len(), 0);
+        assert_eq!(live.body, "raw body with  spaces");
+    }
+
+    #[test]
+    fn last_for_ignores_zero_expiry_and_unrelated_receivers() {
+        let created = Utc::now().timestamp() as u32;
+        let mut history = MessageHistory::new(100, 600);
+        history.push(message(mid(1), CHANNEL_A, true, created, 30));
+        history.push(message(mid(2), CHANNEL_B, true, created, 30));
+        history.push(message(mid(3), CHANNEL_A, false, created, 30));
+        history.push(message(mid(4), CHANNEL_A, true, created, 0));
+
+        let private_a = Receiver {
+            id: crate::channel::ChannelId::from_hex(CHANNEL_A).unwrap(),
+            is_private: true,
+            signature: vec![],
+        };
+        assert_eq!(history.last_for(&[private_a]), Some(mid(1)));
+        assert_eq!(history.last_for(&[]), None);
     }
 }

@@ -7,7 +7,7 @@ Push-сервер это компонент Битрикс24 для поддер
 Минимальный запуск за 2 минуты:
 
 ```bash
-docker run -d --name push -p 9099:9099 gromdron/bitrix-push-workspace:v2.0
+docker run -d --name push -p 9099:9099 gromdron/bitrix-push-workspace:v2.1
 ```
 
 Или через `docker-compose.yml`:
@@ -15,7 +15,7 @@ docker run -d --name push -p 9099:9099 gromdron/bitrix-push-workspace:v2.0
 ```yaml
 services:
   push:
-    image: gromdron/bitrix-push-workspace:v2.0
+    image: gromdron/bitrix-push-workspace:v2.1
     container_name: push
     ports:
       - "9099:9099"
@@ -60,10 +60,12 @@ location ~* ^/bitrix/subws/ {
 }
 
 location ~* ^/bitrix/sub/ {
-    rewrite ^/bitrix/sub/(.*)$ /bitrix/subws/$1 break;
     proxy_pass http://push-upstream;
     proxy_max_temp_file_size 0;
     proxy_read_timeout  43800;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
 }
 
 location ~* ^/bitrix/rest/ {
@@ -90,7 +92,7 @@ location ~* ^/bitrix/rest/ {
 **Dockerfile:**
 
 ```dockerfile
-FROM gromdron/bitrix-push-workspace:v2.0
+FROM gromdron/bitrix-push-workspace:v2.1
 
 WORKDIR /opt/push-server
 
@@ -112,13 +114,13 @@ CMD ["push-server"]
 | Параметр | По умолчанию | Описание |
 |----------|-------------|----------|
 | `general.port` | 9099 | Порт сервера |
+| `general.max_payload_size` | 1048576 | Максимальный размер входящего HTTP-пакета в байтах; при превышении сервер возвращает `413` |
 | `history.max_length` | 5000 | Максимум сообщений в истории |
-| `history.max_ttl` | 600 | Максимальное время жизни сообщений (сек) |
-| `history.default_ttl` | 30 | TTL по умолчанию (сек) |
-| `security.enabled` | false | Проверка HMAC-подписи каналов |
-| `security.key` | — | Ключ подписи |
-| `log.level` | trace | Уровень логирования |
-| `long_poll.timeout_secs` | 30 | Таймаут long-poll запросов (сек) |
+| `history.max_ttl` | 600 | Зарезервированное ограничение TTL; в версии 2.1 не применяется |
+| `security.enabled` | true | Обязательная проверка HMAC-SHA1-подписей каналов |
+| `security.key` | тестовый ключ в примере | Ключ HMAC; замените его в рабочем окружении |
+| `log.level` | info | Уровень логирования |
+| `long_poll.timeout_secs` | 40 | Таймаут long-poll запросов (сек) |
 
 Параметры можно переопределить через переменные окружения с префиксом `PUSH_`, например: `PUSH_GENERAL_PORT=8080`.
 
